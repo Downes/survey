@@ -366,14 +366,108 @@ def take_survey(survey_id):
     return render_template("survey_form.html", survey=survey)
 
 
+@app.route("/s/<survey_id>.json", methods=["GET"])
+def take_survey_json(survey_id):
+    # Public, no-auth definition so a survey can be rendered anywhere (e.g. a
+    # CList-posted page) and submitted back here. Owner is deliberately left out;
+    # is_open is included so clients can show "closed" instead of a dead form.
+    survey = _survey_dict(get_db(), survey_id)
+    if not survey:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(survey)
+
+
+def _wants_json():
+    # A remote form/page asks for a JSON reply by sending a JSON body,
+    # ?format=json, or an Accept header that prefers JSON over HTML.
+    if request.is_json or request.args.get("format") == "json":
+        return True
+    best = request.accept_mimetypes.best_match(["text/html", "application/json"])
+    return best == "application/json" and request.accept_mimetypes[best] > request.accept_mimetypes["text/html"]
+
+
+class _BadAnswer(ValueError):
+    pass
+
+
+def _answer_source():
+    # Answers come from form fields (q<id>) or a JSON body {"answers": {"q<id>": value}};
+    # return a uniform getter pair (single value, list of values) over either.
+    if request.is_json:
+        body = request.get_json(silent=True) or {}
+        answers = body.get("answers") if isinstance(body, dict) else None
+        if not isinstance(answers, dict):
+            answers = {}
+
+        def get_one(field):
+            value = answers.get(field)
+            return None if value is None else str(value)
+
+        def get_many(field):
+            value = answers.get(field)
+            if value is None:
+                return []
+            return [str(v) for v in (value if isinstance(value, list) else [value])]
+        return get_one, get_many
+    return request.form.get, request.form.getlist
+
+
+def _option_index(raw, q):
+    # Option answers are stored as indices; reject anything that isn't a valid one
+    # rather than letting int() raise a 500 or storing an out-of-range index.
+    try:
+        idx = int(raw)
+    except (TypeError, ValueError):
+        raise _BadAnswer(f"Invalid answer for question {q['id']}")
+    if idx < 0 or idx >= len(q.get("options") or []):
+        raise _BadAnswer(f"Invalid answer for question {q['id']}")
+    return idx
+
+
 @app.route("/s/<survey_id>", methods=["POST"])
 def submit_response(survey_id):
+    as_json = _wants_json()
+
+    def reply(heading, message, status=200, error=None):
+        if as_json:
+            if error:
+                return jsonify({"ok": False, "error": error, "message": message}), status
+            return jsonify({"ok": True, "message": message}), status
+        return render_template("message.html", heading=heading, message=message), status
+
     db = get_db()
     survey = _survey_dict(db, survey_id)
     if not survey:
-        return render_template("message.html", heading="Not found", message="This survey doesn't exist."), 404
+        return reply("Not found", "This survey doesn't exist.", 404, "Not found")
     if not survey["is_open"]:
-        return render_template("message.html", heading="Closed", message="This survey is no longer accepting responses.")
+        # HTML keeps its original 200 page; JSON clients get a real error status.
+        return reply("Closed", "This survey is no longer accepting responses.",
+                     409 if as_json else 200, "Closed")
+
+    # Parse and validate every answer before writing anything, so bad input
+    # yields a 400 instead of a half-written response or a 500.
+    get_one, get_many = _answer_source()
+    parsed = []
+    try:
+        for q in survey["questions"]:
+            field = f"q{q['id']}"
+            if q["type"] == "multiple":
+                value = [_option_index(i, q) for i in get_many(field) if i != ""]
+                if not value:
+                    continue
+            elif q["type"] == "single":
+                raw = get_one(field)
+                if raw is None or raw == "":
+                    continue
+                value = _option_index(raw, q)
+            else:
+                raw = (get_one(field) or "").strip()
+                if not raw:
+                    continue
+                value = raw
+            parsed.append((q["id"], value))
+    except _BadAnswer as exc:
+        return reply("Invalid response", str(exc), 400, "Invalid answer")
 
     response_id = uuid.uuid4().hex
     ip_hash = _response_ip_hash(survey_id, _client_ip())
@@ -386,29 +480,74 @@ def submit_response(survey_id):
         # Already responded from this IP — say nothing and pretend it worked,
         # so a repeat submitter can't tell they were blocked.
         db.rollback()
-        return render_template("message.html", heading="Thank you", message="Your response has been recorded.")
-    for q in survey["questions"]:
-        field = f"q{q['id']}"
-        if q["type"] == "multiple":
-            value = [int(i) for i in request.form.getlist(field)]
-            if not value:
-                continue
-        elif q["type"] == "single":
-            raw = request.form.get(field)
-            if raw is None or raw == "":
-                continue
-            value = int(raw)
-        else:
-            raw = request.form.get(field, "").strip()
-            if not raw:
-                continue
-            value = raw
+        return reply("Thank you", "Your response has been recorded.")
+    # store each already-validated answer against this response
+    for question_id, value in parsed:
         db.execute(
             "INSERT INTO answers (response_id, question_id, value) VALUES (?, ?, ?)",
-            (response_id, q["id"], json.dumps(value)),
+            (response_id, question_id, json.dumps(value)),
         )
     db.commit()
-    return render_template("message.html", heading="Thank you", message="Your response has been recorded.")
+    return reply("Thank you", "Your response has been recorded.")
+
+
+# ---------------------------------------------------------------- service description
+
+# Same shape as the Portable Web Spaces /service document: specs keyed by a spec
+# URI, each listing the version and optional features this instance supports.
+# There is no published survey spec, so the key is a URI we define ourselves.
+# Clients (CList) check features here before offering an action, rather than
+# assuming every survey instance runs the same code.
+SERVICE_SPEC_URI = "https://survey.mooc.ca/spec/survey"
+SERVICE_SPEC_VERSION = "1.0"
+SERVICE_FEATURES = [
+    "public-json",   # GET /s/{id}.json
+    "json-submit",   # POST /s/{id} with a JSON body and/or JSON reply
+    "results",       # GET /api/surveys/{id}/results
+    "csv-export",    # GET /api/surveys/{id}/export.csv
+    "html-prompts",  # sanitized HTML allowed in prompts/options
+]
+SERVICE_INSTANCE = {"name": "survey", "version": "2026-12-20"}
+
+
+@app.route("/service", methods=["GET"])
+def service_description():
+    body = {
+        "url": f"{BASE_URL}/service",
+        "specs": {
+            SERVICE_SPEC_URI: [{
+                "version": SERVICE_SPEC_VERSION,
+                "surveys": f"{BASE_URL}/api/surveys",
+                "questionTypes": sorted(QUESTION_TYPES),
+                "features": SERVICE_FEATURES,
+                "endpoints": {
+                    "list": "GET /api/surveys",
+                    "create": "POST /api/surveys",
+                    "read": "GET /api/surveys/{id}",
+                    "update": "PUT /api/surveys/{id}",
+                    "delete": "DELETE /api/surveys/{id}",
+                    "results": "GET /api/surveys/{id}/results",
+                    "export": "GET /api/surveys/{id}/export.csv",
+                    "form": "GET /s/{id}",
+                    "definition": "GET /s/{id}.json",
+                    "submit": "POST /s/{id}",
+                },
+                "auth": "Bearer token from any kvstore instance (JWT verified via issuer JWKS); /s/* needs none",
+            }],
+        },
+        "instance": SERVICE_INSTANCE,
+    }
+    resp = jsonify(body)
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
+
+
+@app.after_request
+def _service_link_header(resp):
+    # Advertise the description on every response so a client holding any
+    # survey URL can discover what this instance supports.
+    resp.headers.setdefault("Link", f'<{BASE_URL}/service>; rel="service"')
+    return resp
 
 
 # ---------------------------------------------------------------- dashboard

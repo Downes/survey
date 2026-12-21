@@ -88,10 +88,42 @@ migrates older `responses` rows (adds `ip_hash` if missing) on every startup.
 | GET    | /api/surveys/{id}/results          | Bearer      | Aggregated counts + text answers     |
 | GET    | /api/surveys/{id}/export.csv       | Bearer or ?token= | Raw responses as CSV            |
 | GET    | /s/{id}                           | none        | Render the survey-taking form        |
-| POST   | /s/{id}                           | none        | Submit a response                    |
+| GET    | /s/{id}.json                      | none        | Public survey definition (no owner; includes is_open) |
+| POST   | /s/{id}                           | none        | Submit a response (HTML or JSON reply — see below) |
+| GET    | /service                          | none        | Service description (capabilities)   |
 | GET    | /                                 | none        | Dashboard (log in, then manage)      |
 | GET    | /admin/settings                   | Bearer, admin | `{schema, values}` — see below      |
 | PUT    | /admin/settings                   | Bearer, admin | Partial key→value map               |
+
+### Remote forms: GET /s/{id}.json + POST /s/{id}
+Lets a survey be rendered anywhere (e.g. a page posted from CList) and
+submitted back here; Caddy already sends `Access-Control-Allow-Origin: *`.
+- `GET /s/{id}.json` returns the `_survey_dict` shape without `owner`, or 404
+  `{"error":"Not found"}`. Question ids are the field names to submit (`q{id}`).
+- `POST /s/{id}` takes form fields `q{id}` (the original form) or a JSON body
+  `{"answers": {"q{id}": value}}`: an int option index for single, a list of indices
+  for multiple, a string for text. It replies in JSON when the body is JSON,
+  `?format=json` is set, or `Accept` prefers `application/json`:
+  `{"ok":true,"message":...}`, 404 not found, 409 closed, 400 invalid answer
+  (`{"ok":false,"error":...,"message":...}`). The HTML reply is unchanged, except
+  that a closed survey still returns 200 and an invalid answer now returns a 400
+  page (it was a 500).
+- All answers are validated before anything is written, and option indices must
+  be in range. A duplicate from the same IP still returns a silent `ok:true`.
+
+### GET /service (service description)
+Modelled on the Portable Web Spaces `/service` document (pws.mooc.ca/service).
+It isn't a general web standard: the `service` link relation comes from RFC 5023,
+and the JSON shape is copied from PWS. The document lists specs keyed by URI;
+ours is the self-defined `https://survey.mooc.ca/spec/survey`, which doesn't resolve.
+Each spec entry has its version, optional `features`, `questionTypes` and endpoint
+templates, plus `instance` {name, version}. Every response carries
+`Link: <BASE_URL/service>; rel="service"`.
+**Keep `SERVICE_FEATURES` / `SERVICE_INSTANCE` in app.py current when endpoints
+change.** Clients such as CList are meant to check features there instead of
+assuming every survey instance runs the same code.
+Caddy doesn't list `Link` in `Access-Control-Expose-Headers`, so cross-origin JS
+can't read that header; fetch `/service` directly instead.
 
 ### POST /api/surveys body
 ```json
