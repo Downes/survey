@@ -25,9 +25,12 @@
   .question-head select { width: auto; flex: 0 0 140px; }
   .question-head input { flex: 1; }
   .remove-q { flex: 0 0 auto; }
+  .question-head .q-required-label { flex: 0 0 auto; margin: 0; font-weight: normal; }
+  .question-head .q-required { flex: none; }
   .survey-row { border: 1px solid #ddd; border-radius: 6px; padding: .8rem; margin-top: .8rem; }
   .survey-row h3 { margin: 0 0 .3rem; font-size: 1rem; }
   .survey-row .meta { color: #666; font-size: .85rem; }
+  .page-links { color: #666; font-size: .85rem; margin-top: 2rem; }
   .survey-row .actions { margin-top: .5rem; display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
   .survey-row .actions a { font-size: .85rem; }
   .bar-row { display: flex; align-items: center; gap: .5rem; margin: .2rem 0; font-size: .9rem; }
@@ -117,6 +120,8 @@
       <div id="results-body"></div>
     </section>
   </section>
+
+  <p class="page-links">For developers: <a href="/spec/survey">survey format and API</a></p>
 
 <script>
 // Default matches this app's KVSTORE_URL (.env); the account-server switcher
@@ -273,21 +278,29 @@ function addQuestion(existing) {
         <option value="text">Free text</option>
       </select>
       <input type="text" class="q-prompt" placeholder="Question prompt">
+      <label class="q-required-label"><input type="checkbox" class="q-required"> Required</label>
       <button type="button" class="btn btn-small btn-secondary remove-q">Remove</button>
     </div>
     <textarea class="q-options" rows="2" placeholder="One option per line"></textarea>
+    <label class="q-other-label"><input type="checkbox" class="q-other"> Add "Other (please specify)"</label>
   `;
   div.querySelector(".remove-q").onclick = () => div.remove();
   const typeSel = div.querySelector(".q-type");
   const optsBox = div.querySelector(".q-options");
   function syncOptsVisibility() {
     optsBox.style.display = typeSel.value === "text" ? "none" : "block";
+    div.querySelector(".q-other-label").style.display = optsBox.style.display;
   }
   typeSel.onchange = syncOptsVisibility;
   if (existing) {
     typeSel.value = existing.type;
     div.querySelector(".q-prompt").value = existing.prompt;
     if (existing.options) optsBox.value = existing.options.join("\n");
+    div.querySelector(".q-required").checked = !!existing.required;
+    div.querySelector(".q-other").checked = !!existing.other;
+    // remembered so saving keeps the code of every option left unchanged
+    div.savedOptions = existing.options || [];
+    div.savedCodes = existing.codes || [];
   }
   syncOptsVisibility();
   questionsDiv.appendChild(div);
@@ -299,9 +312,16 @@ function collectQuestions() {
   return Array.from(questionsDiv.children).map(div => {
     const type = div.querySelector(".q-type").value;
     const prompt = div.querySelector(".q-prompt").value.trim();
-    const q = { type, prompt };
+    const q = { type, prompt, required: div.querySelector(".q-required").checked };
     if (type !== "text") {
+      q.other = div.querySelector(".q-other").checked;
       q.options = div.querySelector(".q-options").value.split("\n").map(s => s.trim()).filter(Boolean);
+      // match codes by option text; null asks the server for an automatic code
+      const saved = (div.savedOptions || []).map((text, i) => ({ text: text.trim(), code: div.savedCodes[i] }));
+      q.codes = q.options.map(text => {
+        const at = saved.findIndex(entry => entry.text === text);
+        return at < 0 ? null : saved.splice(at, 1)[0].code || null;
+      });
     }
     return q;
   }).filter(q => q.prompt);
@@ -421,8 +441,10 @@ async function showResults(id, title) {
           block.appendChild(d);
         });
       } else {
-        const max = Math.max(1, ...Object.values(q.counts));
-        Object.entries(q.counts).forEach(([opt, count]) => {
+        const rows = Object.entries(q.counts);
+        if (q.other) rows.push(["Other", q.other.count]);
+        const max = Math.max(1, ...rows.map(row => row[1]));
+        rows.forEach(([opt, count]) => {
           const r = document.createElement("div");
           r.className = "bar-row";
           r.innerHTML = `
@@ -431,6 +453,13 @@ async function showResults(id, title) {
             <div class="bar-count">${count}</div>
           `;
           block.appendChild(r);
+        });
+        // typed by respondents, so shown as plain text like any free-text answer
+        (q.other?.answers || []).forEach(a => {
+          const d = document.createElement("div");
+          d.className = "text-answer";
+          d.textContent = `Other: ${a}`;
+          block.appendChild(d);
         });
       }
       body.appendChild(block);

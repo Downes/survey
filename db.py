@@ -43,7 +43,10 @@ def init_db():
             position  INTEGER NOT NULL,
             type      TEXT NOT NULL CHECK (type IN ('single', 'multiple', 'text')),
             prompt    TEXT NOT NULL,
-            options   TEXT
+            options   TEXT,
+            required  INTEGER NOT NULL DEFAULT 0,
+            codes     TEXT,
+            other     INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS responses (
@@ -57,7 +60,8 @@ def init_db():
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             response_id TEXT NOT NULL REFERENCES responses(id) ON DELETE CASCADE,
             question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
-            value       TEXT NOT NULL
+            value       TEXT NOT NULL,
+            other       TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_questions_survey ON questions(survey_id);
@@ -68,6 +72,20 @@ def init_db():
     existing_cols = {row[1] for row in db.execute("PRAGMA table_info(responses)")}
     if "ip_hash" not in existing_cols:
         db.execute("ALTER TABLE responses ADD COLUMN ip_hash TEXT")
+    # Migration: required/codes were added later. Existing questions become
+    # optional, and their NULL codes are derived from the option text on read.
+    question_cols = {row[1] for row in db.execute("PRAGMA table_info(questions)")}
+    if "required" not in question_cols:
+        db.execute("ALTER TABLE questions ADD COLUMN required INTEGER NOT NULL DEFAULT 0")
+    if "codes" not in question_cols:
+        db.execute("ALTER TABLE questions ADD COLUMN codes TEXT")
+    # Migration: "Other: please specify". The question flag turns the choice on;
+    # answers.other holds what was typed, and NULL means Other wasn't chosen.
+    if "other" not in question_cols:
+        db.execute("ALTER TABLE questions ADD COLUMN other INTEGER NOT NULL DEFAULT 0")
+    answer_cols = {row[1] for row in db.execute("PRAGMA table_info(answers)")}
+    if "other" not in answer_cols:
+        db.execute("ALTER TABLE answers ADD COLUMN other TEXT")
     # One response per (survey, ip_hash); NULL ip_hash (e.g. IP unavailable)
     # is never deduplicated, since SQLite treats NULLs as distinct in a unique index.
     db.execute(

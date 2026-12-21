@@ -1,3 +1,7 @@
+{% macro other_choice(q, input) -%}
+<label><input type="{{ input }}" name="q{{ q.id }}" value="_other"{% if q.required and input == "radio" %} required{% endif %}> Other (please specify):</label>
+        <input type="text" name="q{{ q.id }}_other" aria-label="Other, please specify">
+{%- endmacro -%}
 <!doctype html>
 <html lang="en">
 <head>
@@ -13,6 +17,7 @@
   legend { font-weight: 600; padding: 0 0 .5rem; }
   label { display: block; margin: .3rem 0; font-weight: normal; }
   textarea, input[type="text"] { width: 100%; box-sizing: border-box; padding: .5rem; font: inherit; }
+  .required { color: #b00; }
   button { margin-top: 1.5rem; padding: .6rem 1.4rem; font-size: 1rem; cursor: pointer; }
 </style>
 </head>
@@ -22,17 +27,19 @@
   <form method="post">
     {% for q in survey.questions %}
     <fieldset>
-      <legend>{{ q.prompt|safe }}</legend>
+      <legend>{{ q.prompt|safe }}{% if q.required %} <span class="required">(required)</span>{% endif %}</legend>
       {% if q.type == "single" %}
         {% for opt in q.options %}
-        <label><input type="radio" name="q{{ q.id }}" value="{{ loop.index0 }}"> {{ opt|safe }}</label>
+        <label><input type="radio" name="q{{ q.id }}" value="{{ q.codes[loop.index0] }}"{% if q.required %} required{% endif %}> {{ opt|safe }}</label>
         {% endfor %}
+        {% if q.other %}{{ other_choice(q, "radio") }}{% endif %}
       {% elif q.type == "multiple" %}
         {% for opt in q.options %}
-        <label><input type="checkbox" name="q{{ q.id }}" value="{{ loop.index0 }}"> {{ opt|safe }}</label>
+        <label><input type="checkbox" name="q{{ q.id }}" value="{{ q.codes[loop.index0] }}"> {{ opt|safe }}</label>
         {% endfor %}
+        {% if q.other %}{{ other_choice(q, "checkbox") }}{% endif %}
       {% else %}
-        <textarea name="q{{ q.id }}" rows="3"></textarea>
+        <textarea name="q{{ q.id }}" rows="3"{% if q.required %} required{% endif %}></textarea>
       {% endif %}
     </fieldset>
     {% endfor %}

@@ -13,10 +13,16 @@ server-rendered HTML form is what respondents fill out.
 ## Database
 - SQLite at `/data/survey.db` (Docker volume `survey_data`)
 - Tables: `surveys (id, owner, title, description, is_open, created, updated)`,
-  `questions (id, survey_id, position, type, prompt, options)`,
-  `responses (id, survey_id, submitted)`, `answers (id, response_id, question_id, value)`
+  `questions (id, survey_id, position, type, prompt, options, required, codes, other)`,
+  `responses (id, survey_id, submitted, ip_hash)`, `answers (id, response_id, question_id, value, other)`
 - `options` is a JSON array of strings, null for text questions.
-- `value` on `answers` is JSON: an int index for `single`, a list of int indices
+- `codes` is a JSON array parallel to `options` (one stable, space-free code per
+  option), null for text questions. Rows from before codes existed also hold null;
+  `_question_dict()` derives their codes from the option text on read.
+- `required` and `questions.other` are 0/1. `answers.other` is the text typed for Other,
+  "" if Other was chosen without text, null if it wasn't chosen. `init_db()` adds these
+  columns and `codes` to older databases on startup.
+- `value` on `answers` is JSON: an int index for `single` (null if Other was chosen), a list of int indices
   for `multiple`, a string for `text`.
 - Initialised automatically on startup via `init_db()` in `db.py`.
 
@@ -47,6 +53,33 @@ server-rendered HTML form is what respondents fill out.
 `single` (radio), `multiple` (checkboxes), `text` (free text). See `QUESTION_TYPES`
 in `app.py`.
 
+## Choice codes and required questions
+- Every question returned by the API has `codes` (null for text) and `required`.
+  Codes exist for exchange with other formats (FHIR, XLSForm, SurveyJS); stored
+  answers are still option indices.
+- Codes are automatic from the option text ("Strongly agree" → `strongly_agree`;
+  repeats get `_2`, `_3`). Callers may supply `codes`: one entry per option, unique,
+  no whitespace, with null or "" meaning "make one for me".
+- Automatic codes are never all digits (option "5" → `option_5`): forms published
+  before codes existed submit the option index, and a code wins over an index, so
+  a numeric automatic code would silently record the wrong option. A caller who
+  supplies numeric codes takes on that ambiguity.
+- A blank answer to a required question is refused with a 400. Radio and text
+  inputs also get the HTML `required` attribute; checkbox groups have no native
+  equivalent, so only the server checks them.
+- A PUT that sends `questions` without `required`/`codes`/`other` resets them (the
+  whole set is replaced), so every client must carry all three fields.
+
+## "Other: please specify"
+- `other: true` on a single or multiple question adds an Other choice with a text box
+  (ignored on text questions). It isn't in `options`; its code is `_other`, which is
+  reserved, so a question with `other` can't use it in `codes`.
+- Submit `_other` as the choice and the text in `q{id}_other` (form field or JSON
+  answer key). Other without text is accepted. Text alone counts as choosing Other,
+  except on a single question where a listed option was picked: the option wins.
+- Results add `"other": {"count", "answers"}` to the question; the CSV shows
+  `Other: <text>`. The text is respondent-submitted: escape it, never render as HTML.
+
 ## HTML in question prompts/options
 Question prompts and single/multiple option text may contain a limited,
 sanitized set of HTML tags (bold, italic, links, lists, headings, etc.) — the
@@ -65,15 +98,23 @@ Allowed tags/attributes are hardcoded in `sanitize.py` to match `rss.js`
 exactly; if that allowlist changes in CList, update both.
 
 ## One response per person
-`submit_response()` hashes the submitter's IP (salted with `IP_HASH_SALT` from
-`.env`) together with the survey id, and stores it on `responses.ip_hash`. A
-partial unique index (`idx_responses_survey_iphash`, `WHERE ip_hash IS NOT
-NULL`) rejects a second insert for the same survey+IP; on that IntegrityError
-the app silently renders the normal "Thank you" page without recording
-anything, so a repeat submitter can't tell they were blocked. No cookies,
-accounts, or client-side state involved — this is an unobtrusive, best-effort
-limit (shared IPs/VPNs can still submit more than once), not a security
-boundary. Client IP is read from Caddy's `X-Forwarded-For` (trusted since
+`submit_response()` hashes the submitter's IP (salted with `IP_HASH_SALT`) together with
+the survey id, and stores it on `responses.ip_hash`. A partial unique index
+(`idx_responses_survey_iphash`, `WHERE ip_hash IS NOT NULL`) rejects a second insert for
+the same survey+IP, and the reply says so: 409 `Already answered` (JSON) or an "Already
+answered" page. (Until 2026-12-21 this was a silent "Thank you", which hid dropped
+responses from people on shared networks.) No cookies, accounts, or client-side state —
+a best-effort limit (VPNs/mobile networks can still submit more than once), not a
+security boundary.
+
+A per-survey "Require sign-in" (one response per account) option was built and removed
+on 2026-12-21: CList would have had to send the respondent's kvstore token to whatever
+server a survey link named, which CList's local-consent rule forbids. The live DB still
+holds the unused `surveys.require_signin` column (all 0) and an empty `respondents`
+table from that brief deployment; nothing reads them. Don't reinstate the feature
+without a scoped token that isn't an account credential.
+
+Client IP is read from Caddy's `X-Forwarded-For` (trusted since
 Caddy is the only reverse proxy in front of this app). `db.py`'s `init_db()`
 migrates older `responses` rows (adds `ip_hash` if missing) on every startup.
 
@@ -91,6 +132,7 @@ migrates older `responses` rows (adds `ip_hash` if missing) on every startup.
 | GET    | /s/{id}.json                      | none        | Public survey definition (no owner; includes is_open) |
 | POST   | /s/{id}                           | none        | Submit a response (HTML or JSON reply — see below) |
 | GET    | /service                          | none        | Service description (capabilities)   |
+| GET    | /spec/survey                      | none        | Spec page: survey JSON and API       |
 | GET    | /                                 | none        | Dashboard (log in, then manage)      |
 | GET    | /admin/settings                   | Bearer, admin | `{schema, values}` — see below      |
 | PUT    | /admin/settings                   | Bearer, admin | Partial key→value map               |
@@ -101,26 +143,31 @@ submitted back here; Caddy already sends `Access-Control-Allow-Origin: *`.
 - `GET /s/{id}.json` returns the `_survey_dict` shape without `owner`, or 404
   `{"error":"Not found"}`. Question ids are the field names to submit (`q{id}`).
 - `POST /s/{id}` takes form fields `q{id}` (the original form) or a JSON body
-  `{"answers": {"q{id}": value}}`: an int option index for single, a list of indices
-  for multiple, a string for text. It replies in JSON when the body is JSON,
+  `{"answers": {"q{id}": value}}`: an option code (or its int index) for single, a
+  list of those for multiple, a string for text (for Other, see above). It replies in JSON when the body is JSON,
   `?format=json` is set, or `Accept` prefers `application/json`:
   `{"ok":true,"message":...}`, 404 not found, 409 closed, 400 invalid answer
+  or unanswered required question
   (`{"ok":false,"error":...,"message":...}`). The HTML reply is unchanged, except
   that a closed survey still returns 200 and an invalid answer now returns a 400
   page (it was a 500).
 - All answers are validated before anything is written, and option indices must
-  be in range. A duplicate from the same IP still returns a silent `ok:true`.
+  be in range. A duplicate gets 409 `Already answered`.
 
 ### GET /service (service description)
 Modelled on the Portable Web Spaces `/service` document (pws.mooc.ca/service).
 It isn't a general web standard: the `service` link relation comes from RFC 5023,
 and the JSON shape is copied from PWS. The document lists specs keyed by URI;
-ours is the self-defined `https://survey.mooc.ca/spec/survey`, which doesn't resolve.
-Each spec entry has its version, optional `features`, `questionTypes` and endpoint
+ours is the self-defined `https://survey.mooc.ca/spec/survey`, which leads to a page
+describing the survey JSON and API (`templates/spec.html`). The entry's `documentation`
+field repeats that address, and the dashboard links to the page at the bottom.
+Each spec entry has its version, optional `features`, `formats`, `questionTypes` and endpoint
 templates, plus `instance` {name, version}. Every response carries
 `Link: <BASE_URL/service>; rel="service"`.
-**Keep `SERVICE_FEATURES` / `SERVICE_INSTANCE` in app.py current when endpoints
-change.** Clients such as CList are meant to check features there instead of
+`formats` lists only what this server itself reads or writes (survey JSON, results CSV),
+not CList's LimeSurvey/SurveyJS/FHIR/Qualtrics conversions.
+**Keep `SERVICE_FEATURES` / `SERVICE_FORMATS` / `SERVICE_INSTANCE` in app.py and
+`templates/spec.html` current when endpoints or the survey JSON change.** Clients such as CList are meant to check features there instead of
 assuming every survey instance runs the same code.
 Caddy doesn't list `Link` in `Access-Control-Expose-Headers`, so cross-origin JS
 can't read that header; fetch `/service` directly instead.
@@ -131,12 +178,14 @@ can't read that header; fetch `/service` directly instead.
   "title": "...",
   "description": "...",
   "questions": [
-    { "type": "single", "prompt": "...", "options": ["a", "b"] },
+    { "type": "single", "prompt": "...", "options": ["a", "b"], "codes": ["x", "y"], "required": true, "other": true },
     { "type": "multiple", "prompt": "...", "options": ["a", "b", "c"] },
     { "type": "text", "prompt": "..." }
   ]
 }
 ```
+`codes`, `required` and `other` are optional (see "Choice codes and required questions"
+and "Other: please specify").
 `PUT` accepts any subset of `title`, `description`, `is_open`, `questions`.
 Updating `questions` replaces the full set (no partial edits/diffing) and is
 **rejected with 409** once the survey has at least one response — editing

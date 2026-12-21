@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Survey service specification {{ version }}</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #222; line-height: 1.5; }
+  h1 { font-size: 1.5rem; margin-bottom: .2rem; }
+  h2 { font-size: 1.15rem; margin-top: 2.2rem; }
+  .meta { color: #555; margin-top: 0; overflow-wrap: anywhere; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+  th, td { border-bottom: 1px solid #ddd; padding: .45rem .6rem .45rem 0; text-align: left; vertical-align: top; }
+  code { font-size: .92em; }
+  pre { background: #f5f5f5; padding: .8rem; overflow-x: auto; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <h1>Survey service specification</h1>
+  <p class="meta">Version {{ version }} · Identifier: <code>{{ uri }}</code></p>
+  <p>This page describes the survey format and web API used by this survey server. It is not a
+    published standard. A server that follows it lists the identifier above in its
+    <a href="/service"><code>/service</code></a> document, with the version, features and formats it
+    supports. Check there before relying on a feature, because servers may run different versions.</p>
+
+  <h2>Survey JSON (<code>survey-json</code>)</h2>
+  <p>Send this to create a survey:</p>
+  <pre><code id="example">{
+  "title": "Lunch survey",
+  "description": "Help us plan the menu.",
+  "questions": [
+    {
+      "type": "single",
+      "prompt": "What would you like?",
+      "options": ["Soup", "Salad"],
+      "codes": ["soup", "salad"],
+      "required": true,
+      "other": true
+    },
+    { "type": "multiple", "prompt": "Which days suit you?", "options": ["Monday", "Tuesday", "Friday"] },
+    { "type": "text", "prompt": "Anything else?" }
+  ]
+}</code></pre>
+
+  <h3>Survey</h3>
+  <div class="scroll"><table>
+    <tr><th>Field</th><th>Meaning</th></tr>
+    <tr><td><code>title</code></td><td>Plain text. Must not be empty.</td></tr>
+    <tr><td><code>description</code></td><td>Plain text. Optional.</td></tr>
+    <tr><td><code>questions</code></td><td>List of at least one question, in display order.</td></tr>
+    <tr><td><code>is_open</code></td><td>Whether responses are accepted. A new survey is always open: this field is
+      ignored when creating, and can be changed with an update.</td></tr>
+    <tr><td><code>id</code>, <code>url</code>, <code>created</code>, <code>updated</code></td><td>Set by the server and
+      returned with the survey. <code>url</code> is the address of the public form.</td></tr>
+  </table></div>
+
+  <h3>Question</h3>
+  <div class="scroll"><table>
+    <tr><th>Field</th><th>Meaning</th></tr>
+    <tr><td><code>type</code></td><td><code>single</code> (choose one), <code>multiple</code> (choose any number) or
+      <code>text</code> (free text).</td></tr>
+    <tr><td><code>prompt</code></td><td>The question. Must not be empty. Limited HTML is allowed, such as bold, italics,
+      links and lists; the server removes anything unsafe.</td></tr>
+    <tr><td><code>options</code></td><td>The choices: at least two for <code>single</code> and <code>multiple</code>;
+      null for <code>text</code>. The same limited HTML is allowed.</td></tr>
+    <tr><td><code>codes</code></td><td>Optional. One short identifier per option, in the same order, unique within the
+      question and without spaces. Leave out the list, or use null for an entry, and the server makes codes from the
+      option text. Codes made only of digits can be confused with option positions, so avoid them.</td></tr>
+    <tr><td><code>required</code></td><td>Optional, true or false. A response that leaves the question blank is refused.</td></tr>
+    <tr><td><code>other</code></td><td>Optional, true or false. Adds an "Other (please specify)" choice with a text box.
+      It is not listed in <code>options</code>. Its code is <code>_other</code>, which the question's own codes then
+      can't use. Ignored for <code>text</code>.</td></tr>
+    <tr><td><code>id</code></td><td>Set by the server. Used to name the answers in a response.</td></tr>
+  </table></div>
+
+  <h2>Requests</h2>
+  <div class="scroll"><table>
+    <tr><th>Request</th><th>Purpose</th><th>Sign-in</th></tr>
+    <tr><td><code>GET /api/surveys</code></td><td>List your surveys</td><td>Yes</td></tr>
+    <tr><td><code>POST /api/surveys</code></td><td>Create a survey</td><td>Yes</td></tr>
+    <tr><td><code>GET /api/surveys/{id}</code></td><td>Read your survey</td><td>Yes</td></tr>
+    <tr><td><code>PUT /api/surveys/{id}</code></td><td>Update your survey</td><td>Yes</td></tr>
+    <tr><td><code>DELETE /api/surveys/{id}</code></td><td>Delete your survey and its responses</td><td>Yes</td></tr>
+    <tr><td><code>GET /api/surveys/{id}/results</code></td><td>Totals and text answers</td><td>Yes</td></tr>
+    <tr><td><code>GET /api/surveys/{id}/export.csv</code></td><td>Responses as CSV</td><td>Yes</td></tr>
+    <tr><td><code>GET /s/{id}.json</code></td><td>Public survey JSON</td><td>No</td></tr>
+    <tr><td><code>GET /s/{id}</code></td><td>Public form (HTML)</td><td>No</td></tr>
+    <tr><td><code>POST /s/{id}</code></td><td>Submit a response</td><td>No</td></tr>
+  </table></div>
+  <p>Requests that need sign-in carry <code>Authorization: Bearer &lt;token&gt;</code>, with a token from any CList
+    account server (kvstore). Only the survey's owner can read, change or delete it through <code>/api</code>.</p>
+  <p>An update may send any of <code>title</code>, <code>description</code>, <code>is_open</code> and
+    <code>questions</code>. Sending <code>questions</code> replaces the whole set, so include every field you want to
+    keep. Once a survey has responses, its questions can't be changed and the server answers 409.</p>
+
+  <h2>Submitting a response</h2>
+  <p>Read the question ids from <code>GET /s/{id}.json</code>. For a survey whose questions have the ids 11, 12 and 13:</p>
+  <pre><code id="response-example">{
+  "answers": {
+    "q11": "_other",
+    "q11_other": "Sandwiches",
+    "q12": ["monday", "friday"],
+    "q13": "No, thank you"
+  }
+}</code></pre>
+  <p>Send one code for <code>single</code>, a list of codes for <code>multiple</code> and a string for
+    <code>text</code>. An option's position, counted from 0, works in place of its code. Text typed for Other goes in
+    <code>q{id}_other</code>. An ordinary HTML form with the same field names also works.</p>
+  <p>A JSON request gets a JSON reply: <code>{"ok": true, "message": …}</code>, or <code>{"ok": false, "error": …,
+    "message": …}</code> with status 400 (invalid or missing answer), 404 (no such survey) or 409 (survey closed,
+    or already answered). A form gets an HTML page, unless it asks for JSON with <code>?format=json</code>.</p>
+  <p>One response is accepted per network address; a repeat gets 409.</p>
+
+  <h2>Results CSV (<code>results-csv</code>)</h2>
+  <p>One row per response. The columns are <code>response_id</code>, <code>submitted</code>, then one per question,
+    headed by its prompt. Choices appear as option text, separated by <code>; </code>, with Other shown as
+    <code>Other: </code> and the typed text. This format is export only.</p>
+</body>
+</html>

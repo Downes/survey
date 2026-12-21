@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import uuid
 
@@ -58,6 +59,53 @@ def _enabled_gate():
 
 # ---------------------------------------------------------------- helpers
 
+# Submitted in place of a code when the respondent picks "Other". Automatic codes
+# never start with an underscore, and callers can't use this one alongside Other.
+OTHER_CODE = "_other"
+
+
+def _auto_code(option, position):
+    # A readable code from the option text ("Strongly agree" -> "strongly_agree").
+    # An all-digit code could be mistaken for an option position, which forms
+    # published before codes existed still submit, so those get a prefix.
+    code = re.sub(r"[\W_]+", "_", strip_tags(option).lower()).strip("_")[:60].strip("_")
+    if not code:
+        return f"option_{position + 1}"
+    return f"option_{code}" if code.isdecimal() else code
+
+
+def _complete_codes(options, supplied=None):
+    # Keep every supplied code; fill the gaps with automatic ones, numbering
+    # any that would repeat a code already used in this question.
+    codes = list(supplied) if supplied else [None] * len(options)
+    used = {c for c in codes if c}
+    for i, option in enumerate(options):
+        if codes[i]:
+            continue
+        base = code = _auto_code(option, i)
+        n = 2
+        while code in used:
+            code = f"{base}_{n}"
+            n += 1
+        codes[i] = code
+        used.add(code)
+    return codes
+
+
+def _validate_codes(codes, options):
+    # Codes are optional, and so is each entry: null or "" asks for an automatic one.
+    if codes is None:
+        return None
+    if not isinstance(codes, list) or len(codes) != len(options):
+        return "codes must be a list with one entry per option"
+    given = [c for c in codes if c is not None and c != ""]
+    if any(not isinstance(c, str) or re.search(r"\s", c) for c in given):
+        return "each code must be text without spaces"
+    if len(set(given)) != len(given):
+        return "codes must be unique within a question"
+    return None
+
+
 def _validate_questions(questions):
     if not isinstance(questions, list) or not questions:
         return "questions must be a non-empty list"
@@ -71,6 +119,14 @@ def _validate_questions(questions):
             opts = q.get("options")
             if not isinstance(opts, list) or len(opts) < 2:
                 return "single/multiple questions need at least 2 options"
+            error = _validate_codes(q.get("codes"), opts)
+            if error:
+                return error
+            if q.get("other") and OTHER_CODE in (q.get("codes") or []):
+                return f"the code {OTHER_CODE} is reserved when a question offers Other"
+        for flag in ("required", "other"):
+            if not isinstance(q.get(flag), (bool, type(None))):
+                return f"{flag} must be true or false"
     return None
 
 
@@ -82,12 +138,37 @@ def _replace_questions(db, survey_id, questions):
     db.execute("DELETE FROM questions WHERE survey_id = ?", (survey_id,))
     for i, q in enumerate(questions):
         options = q.get("options") if q["type"] in ("single", "multiple") else None
+        codes = None
         if options is not None:
             options = [sanitize_html(o) for o in options]
+            codes = _complete_codes(options, q.get("codes"))
         db.execute(
-            "INSERT INTO questions (survey_id, position, type, prompt, options) VALUES (?, ?, ?, ?, ?)",
-            (survey_id, i, q["type"], sanitize_html(q["prompt"]), json.dumps(options) if options is not None else None),
+            "INSERT INTO questions (survey_id, position, type, prompt, options, required, codes, other) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                survey_id, i, q["type"], sanitize_html(q["prompt"]),
+                json.dumps(options) if options is not None else None,
+                1 if q.get("required") else 0,
+                json.dumps(codes) if codes is not None else None,
+                1 if options is not None and q.get("other") else 0,  # no meaning for text questions
+            ),
         )
+
+
+def _question_dict(row):
+    options = json.loads(row["options"]) if row["options"] else None
+    codes = json.loads(row["codes"]) if row["codes"] else None
+    if options and not codes:
+        codes = _complete_codes(options)  # question stored before codes existed
+    return {
+        "id": row["id"],
+        "type": row["type"],
+        "prompt": row["prompt"],
+        "options": options,
+        "codes": codes,
+        "required": bool(row["required"]),
+        "other": bool(row["other"]),
+    }
 
 
 def _survey_dict(db, survey_id, include_owner=False):
@@ -95,18 +176,10 @@ def _survey_dict(db, survey_id, include_owner=False):
     if not survey:
         return None
     rows = db.execute(
-        "SELECT id, position, type, prompt, options FROM questions WHERE survey_id = ? ORDER BY position",
+        "SELECT id, position, type, prompt, options, required, codes, other FROM questions WHERE survey_id = ? ORDER BY position",
         (survey_id,),
     ).fetchall()
-    questions = [
-        {
-            "id": r["id"],
-            "type": r["type"],
-            "prompt": r["prompt"],
-            "options": json.loads(r["options"]) if r["options"] else None,
-        }
-        for r in rows
-    ]
+    questions = [_question_dict(r) for r in rows]
     out = {
         "id": survey["id"],
         "title": survey["title"],
@@ -256,6 +329,13 @@ def delete_survey(survey_id):
     return "", 204
 
 
+def _chosen_indices(value):
+    # A stored choice answer as a list. A single answer of null means only Other was chosen.
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
 @app.route("/api/surveys/<survey_id>/results", methods=["GET"])
 def survey_results(survey_id):
     identity, err = verify_identity()
@@ -267,7 +347,7 @@ def survey_results(survey_id):
         return forbidden
 
     questions = db.execute(
-        "SELECT id, type, prompt, options FROM questions WHERE survey_id = ? ORDER BY position",
+        "SELECT id, type, prompt, options, other FROM questions WHERE survey_id = ? ORDER BY position",
         (survey_id,),
     ).fetchall()
     total = db.execute(
@@ -277,7 +357,7 @@ def survey_results(survey_id):
     results = []
     for q in questions:
         answers = db.execute(
-            "SELECT value FROM answers WHERE question_id = ?", (q["id"],)
+            "SELECT value, other FROM answers WHERE question_id = ?", (q["id"],)
         ).fetchall()
         if q["type"] == "text":
             results.append({
@@ -291,16 +371,20 @@ def survey_results(survey_id):
             counts = {opt: 0 for opt in options}
             for a in answers:
                 value = json.loads(a["value"])
-                indices = value if isinstance(value, list) else [value]
-                for i in indices:
+                for i in _chosen_indices(value):
                     if 0 <= i < len(options):
                         counts[options[i]] += 1
-            results.append({
+            result = {
                 "question_id": q["id"],
                 "type": q["type"],
                 "prompt": q["prompt"],
                 "counts": counts,
-            })
+            }
+            if q["other"]:
+                # kept apart from counts, where an option might also be called "Other"
+                typed = [a["other"] for a in answers if a["other"] is not None]
+                result["other"] = {"count": len(typed), "answers": [t for t in typed if t]}
+            results.append(result)
 
     return jsonify({"survey_id": survey_id, "total_responses": total, "questions": results})
 
@@ -316,7 +400,7 @@ def export_csv(survey_id):
         return forbidden
 
     questions = db.execute(
-        "SELECT id, type, prompt, options FROM questions WHERE survey_id = ? ORDER BY position",
+        "SELECT id, type, prompt, options, other FROM questions WHERE survey_id = ? ORDER BY position",
         (survey_id,),
     ).fetchall()
     responses = db.execute(
@@ -330,22 +414,24 @@ def export_csv(survey_id):
 
     for resp in responses:
         answers = {
-            a["question_id"]: json.loads(a["value"])
+            a["question_id"]: (json.loads(a["value"]), a["other"])
             for a in db.execute(
-                "SELECT question_id, value FROM answers WHERE response_id = ?", (resp["id"],)
+                "SELECT question_id, value, other FROM answers WHERE response_id = ?", (resp["id"],)
             ).fetchall()
         }
         row = [resp["id"], resp["submitted"]]
         for q in questions:
-            value = answers.get(q["id"])
-            if value is None:
+            value, other = answers.get(q["id"], (None, None))
+            if value is None and other is None:
                 row.append("")
             elif q["type"] == "text":
                 row.append(value)
             else:
                 options = json.loads(q["options"])
-                indices = value if isinstance(value, list) else [value]
-                row.append("; ".join(strip_tags(options[i]) for i in indices if 0 <= i < len(options)))
+                chosen = [strip_tags(options[i]) for i in _chosen_indices(value) if 0 <= i < len(options)]
+                if other is not None:
+                    chosen.append(f"Other: {other}" if other else "Other")
+                row.append("; ".join(chosen))
         writer.writerow(row)
 
     resp = app.response_class(buf.getvalue(), mimetype="text/csv")
@@ -390,6 +476,10 @@ class _BadAnswer(ValueError):
     pass
 
 
+class _MissingAnswer(ValueError):
+    pass
+
+
 def _answer_source():
     # Answers come from form fields (q<id>) or a JSON body {"answers": {"q<id>": value}};
     # return a uniform getter pair (single value, list of values) over either.
@@ -413,8 +503,12 @@ def _answer_source():
 
 
 def _option_index(raw, q):
-    # Option answers are stored as indices; reject anything that isn't a valid one
+    # Option answers are stored as indices but may be submitted as a code or an
+    # index; a code wins if both would match. Reject anything that is neither,
     # rather than letting int() raise a 500 or storing an out-of-range index.
+    codes = q.get("codes") or []
+    if raw in codes:
+        return codes.index(raw)
     try:
         idx = int(raw)
     except (TypeError, ValueError):
@@ -448,26 +542,50 @@ def submit_response(survey_id):
     # yields a 400 instead of a half-written response or a 500.
     get_one, get_many = _answer_source()
     parsed = []
+
+    def check_optional(q):
+        # A blank answer is simply skipped, unless the question is required.
+        if q["required"]:
+            raise _MissingAnswer(f"Please answer: {strip_tags(q['prompt'])}")
+
     try:
         for q in survey["questions"]:
             field = f"q{q['id']}"
+            other = None  # what was typed for Other; stays None unless Other was chosen
+            typed = (get_one(f"{field}_other") or "").strip() if q["other"] else ""
             if q["type"] == "multiple":
-                value = [_option_index(i, q) for i in get_many(field) if i != ""]
-                if not value:
+                raw = [v for v in get_many(field) if v != ""]
+                # filling in the box counts as choosing Other, even if it wasn't ticked
+                if q["other"] and (typed or OTHER_CODE in raw):
+                    other = typed
+                    raw = [v for v in raw if v != OTHER_CODE]
+                # the same option may arrive as both code and index; count it once
+                value = list(dict.fromkeys(_option_index(v, q) for v in raw))
+                if not value and other is None:
+                    check_optional(q)
                     continue
             elif q["type"] == "single":
-                raw = get_one(field)
-                if raw is None or raw == "":
+                raw = get_one(field) or ""
+                # a listed option that was picked wins over text left in the box
+                if q["other"] and (raw == OTHER_CODE or (typed and not raw)):
+                    value, other = None, typed
+                elif not raw:
+                    check_optional(q)
                     continue
-                value = _option_index(raw, q)
+                else:
+                    value = _option_index(raw, q)
             else:
                 raw = (get_one(field) or "").strip()
                 if not raw:
+                    check_optional(q)
                     continue
                 value = raw
-            parsed.append((q["id"], value))
+            parsed.append((q["id"], value, other))
     except _BadAnswer as exc:
         return reply("Invalid response", str(exc), 400, "Invalid answer")
+    except _MissingAnswer as exc:
+        hint = "" if as_json else " (use your browser's Back button to return to the form)"
+        return reply("Answer required", f"{exc}{hint}", 400, "Answer required")
 
     response_id = uuid.uuid4().hex
     ip_hash = _response_ip_hash(survey_id, _client_ip())
@@ -477,15 +595,16 @@ def submit_response(survey_id):
             (response_id, survey_id, ip_hash),
         )
     except sqlite3.IntegrityError:
-        # Already responded from this IP — say nothing and pretend it worked,
-        # so a repeat submitter can't tell they were blocked.
+        # Already responded from this network address. Say so: a silent "thank you"
+        # hid the loss from someone on a shared network whose answers were dropped.
         db.rollback()
-        return reply("Thank you", "Your response has been recorded.")
+        return reply("Already answered", "A response from your network address has already been recorded "
+                     "for this survey.", 409, "Already answered")
     # store each already-validated answer against this response
-    for question_id, value in parsed:
+    for question_id, value, other in parsed:
         db.execute(
-            "INSERT INTO answers (response_id, question_id, value) VALUES (?, ?, ?)",
-            (response_id, question_id, json.dumps(value)),
+            "INSERT INTO answers (response_id, question_id, value, other) VALUES (?, ?, ?, ?)",
+            (response_id, question_id, json.dumps(value), other),
         )
     db.commit()
     return reply("Thank you", "Your response has been recorded.")
@@ -495,19 +614,31 @@ def submit_response(survey_id):
 
 # Same shape as the Portable Web Spaces /service document: specs keyed by a spec
 # URI, each listing the version and optional features this instance supports.
-# There is no published survey spec, so the key is a URI we define ourselves.
+# There is no published survey spec, so the key is a URI we define ourselves; it
+# leads to a page describing the format (templates/spec.html).
 # Clients (CList) check features here before offering an action, rather than
 # assuming every survey instance runs the same code.
 SERVICE_SPEC_URI = "https://survey.mooc.ca/spec/survey"
-SERVICE_SPEC_VERSION = "1.0"
+SERVICE_SPEC_VERSION = "1.5"
 SERVICE_FEATURES = [
     "public-json",   # GET /s/{id}.json
     "json-submit",   # POST /s/{id} with a JSON body and/or JSON reply
     "results",       # GET /api/surveys/{id}/results
     "csv-export",    # GET /api/surveys/{id}/export.csv
     "html-prompts",  # sanitized HTML allowed in prompts/options
+    "choice-codes",  # questions carry `codes`; answers may be sent as codes
+    "required",      # questions carry `required`; blank ones are refused
+    "other",         # choice questions may offer Other (code "_other", text in q{id}_other)
 ]
-SERVICE_INSTANCE = {"name": "survey", "version": "2026-12-20"}
+# Formats this server itself reads (import) or writes (export). Conversions done by
+# a client, such as CList's LimeSurvey or SurveyJS support, don't belong here.
+SERVICE_FORMATS = [
+    {"id": "survey-json", "mediaType": "application/json",
+     "import": "POST /api/surveys", "export": "GET /s/{id}.json"},
+    {"id": "results-csv", "mediaType": "text/csv",
+     "export": "GET /api/surveys/{id}/export.csv"},
+]
+SERVICE_INSTANCE = {"name": "survey", "version": "2026-12-21.5"}
 
 
 @app.route("/service", methods=["GET"])
@@ -517,9 +648,11 @@ def service_description():
         "specs": {
             SERVICE_SPEC_URI: [{
                 "version": SERVICE_SPEC_VERSION,
+                "documentation": SERVICE_SPEC_URI,
                 "surveys": f"{BASE_URL}/api/surveys",
                 "questionTypes": sorted(QUESTION_TYPES),
                 "features": SERVICE_FEATURES,
+                "formats": SERVICE_FORMATS,
                 "endpoints": {
                     "list": "GET /api/surveys",
                     "create": "POST /api/surveys",
@@ -540,6 +673,12 @@ def service_description():
     resp = jsonify(body)
     resp.headers["Cache-Control"] = "public, max-age=3600"
     return resp
+
+
+@app.route("/spec/survey", methods=["GET"])
+def survey_spec():
+    # What SERVICE_SPEC_URI leads to: the survey format and API, for other developers.
+    return render_template("spec.html", version=SERVICE_SPEC_VERSION, uri=SERVICE_SPEC_URI)
 
 
 @app.after_request
