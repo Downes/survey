@@ -287,6 +287,9 @@ and receiving explicit user confirmation.
   once an admin saves one. Does NOT gate ordinary token verification, which is open
   to any issuer.
 - `DATA_DIR`             — Path to SQLite DB directory (default: /data)
+- `IP_HASH_SALT`         — salt for the one-response-per-person IP hash. Optional since
+  2026-12-22: if unset, one is created once in `$DATA_DIR/ip_hash_salt` (mode 600) and
+  reused (for self-hosted installs with no .env). A value saved in Admin overrides both.
 - `ADMIN_USERNAMES`      — Comma-separated kvstore usernames allowed to use `/admin/settings`
 
 ## Status

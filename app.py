@@ -4,12 +4,13 @@ import io
 import json
 import os
 import re
+import secrets
 import sqlite3
 import uuid
 
 from flask import Flask, request, jsonify, render_template, redirect, url_for, send_from_directory, g
 
-from db import get_db, close_db, init_db
+from db import get_db, close_db, init_db, DATA_DIR
 from auth import verify_identity, verify_admin_token, owns, my_owner_values, ALLOWED_KVSTORE_URLS_DEFAULT
 from sanitize import sanitize_html, strip_tags
 from clist_server_admin.sqlite import SettingField, init_settings_table, get_setting, register_admin_settings_routes
@@ -18,6 +19,31 @@ app = Flask(__name__)
 app.teardown_appcontext(close_db)
 
 BASE_URL = os.environ.get("BASE_URL", "https://survey.mooc.ca")
+
+
+def _load_or_create_secret(data_dir, name):
+    # Self-hosted installs need no .env: create the secret once and keep it
+    # in the data volume, so restarts and rebuilds reuse the same value.
+    path = os.path.join(data_dir, name)
+    try:
+        with open(path) as f:
+            value = f.read().strip()
+        if value:
+            return value
+    except FileNotFoundError:
+        pass
+    os.makedirs(data_dir, exist_ok=True)
+    value = secrets.token_hex(32)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # another process created it first; use theirs
+        with open(path) as f:
+            return f.read().strip()
+    with os.fdopen(fd, 'w') as f:
+        f.write(value)
+    return value
+
 QUESTION_TYPES = {"single", "multiple", "text"}
 
 SETTINGS_SCHEMA = [
@@ -44,7 +70,9 @@ SETTINGS_SCHEMA = [
 
 SETTINGS_DEFAULTS = {
     "ENABLED": "true",
-    "IP_HASH_SALT": os.environ.get("IP_HASH_SALT", ""),
+    # An env value wins; otherwise use (or create) the one in the data volume.
+    # A value saved in Admin still overrides either.
+    "IP_HASH_SALT": os.environ.get("IP_HASH_SALT") or _load_or_create_secret(DATA_DIR, "ip_hash_salt"),
     "ALLOWED_KVSTORE_URLS": ALLOWED_KVSTORE_URLS_DEFAULT,
 }
 
