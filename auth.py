@@ -28,6 +28,14 @@ def _allowed_admin_issuers():
     return {u.strip() for u in raw.split(",") if u.strip()}
 
 
+def allowed_kvstore_urls_ordered():
+    # Same setting as _allowed_admin_issuers(), but keeps the admin's order:
+    # the first entry is the dashboard's default account server.
+    raw = get_setting(get_db(), "ALLOWED_KVSTORE_URLS",
+                      default=ALLOWED_KVSTORE_URLS_DEFAULT)
+    return [u.strip() for u in raw.split(",") if u.strip()]
+
+
 def _bearer_header():
     # Accepts the token either as an Authorization: Bearer header (normal API
     # calls) or as a ?token= query param (needed for plain <a href> downloads

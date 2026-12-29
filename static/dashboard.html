@@ -6,7 +6,7 @@
 <title>Surveys</title>
 <!-- Reuse CList's own design tokens (--highlight-color etc.), .btn/.btn-small/
      .btn-secondary, and form-field styling instead of redefining them here. -->
-<link rel="stylesheet" href="https://clist.mooc.ca/css/interface.css">
+<link rel="stylesheet" href="__CLIST_URL__/css/interface.css">
 <style>
   /* interface.css is written for CList's single-page app shell (fixed-height,
      overflow:hidden, flex-centered body). Survey is a normal scrolling
@@ -86,8 +86,7 @@
       <div id="change-server-panel" style="display:none">
         <label>Account server<br>
           <select id="server-select">
-            <option value="https://kvstore.mooc.ca">kvstore.mooc.ca</option>
-            <option value="https://kvstore.downes.ca">kvstore.downes.ca</option>
+            <!--KVSTORE_OPTIONS-->
           </select>
         </label>
         <div class="authbtns">
@@ -124,14 +123,18 @@
   <p class="page-links">For developers: <a href="/spec/survey">survey format and API</a></p>
 
 <script>
-// Default matches this app's KVSTORE_URL (.env); the account-server switcher
-// below lets a user point at a different kvstore instance (e.g.
-// kvstore.downes.ca), same as CList's #authModal "Change" link. The backend
-// (auth.py) verifies against whichever instance actually issued the token
-// (read from the JWT's "iss" claim, restricted to ALLOWED_KVSTORE_URLS), so
-// this just needs to match what the user picks at login time.
+// The server fills #server-select from ALLOWED_KVSTORE_URLS (app.py "/"), in
+// order; the first entry is the default. The account-server switcher below
+// lets a user pick another listed instance, same as CList's #authModal
+// "Change" link. The backend (auth.py) verifies against whichever instance
+// actually issued the token (read from the JWT's "iss" claim), so this just
+// needs to match what the user picks at login time. A saved choice no
+// longer in the list falls back to the first entry.
 const KVSTORE_URL_KEY = "survey_kvstore_url";
-let KVSTORE_URL = localStorage.getItem(KVSTORE_URL_KEY) || "https://kvstore.mooc.ca";
+const SERVER_OPTIONS = [...document.querySelectorAll("#server-select option")]
+  .map(o => o.value);
+let KVSTORE_URL = localStorage.getItem(KVSTORE_URL_KEY);
+if (!SERVER_OPTIONS.includes(KVSTORE_URL)) KVSTORE_URL = SERVER_OPTIONS[0] || "";
 
 const TOKEN_KEY = "survey_token";
 const USERNAME_KEY = "survey_username";

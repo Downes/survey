@@ -223,7 +223,8 @@ the literal. Each `SettingField` also carries a `help` string, surfaced by
 CList's "Help" link/modal in the App Settings panel.
 
 ## Dashboard styling
-`static/dashboard.html` links CList's `https://clist.mooc.ca/css/interface.css`
+`static/dashboard.html` links CList's `interface.css` (from `CLIST_URL`, filled in
+by the `/` route — see "Dashboard auth model")
 directly rather than redefining its design tokens/button styles locally —
 every button in the dashboard uses `.btn`/`.btn-small`/`.btn-secondary` from
 that file (same classes CList itself uses), so there's one source of truth
@@ -253,8 +254,13 @@ in both the `kvstore.mooc.ca` and `kvstore.downes.ca` blocks of
 needs the same addition.
 
 **Account server switcher.** Like CList, the dashboard lets the user pick
-which kvstore instance to log into (`kvstore.mooc.ca` or `kvstore.downes.ca`),
-persisted in `localStorage` under `survey_kvstore_url`. Because each kvstore
+which kvstore instance to log into, persisted in `localStorage` under
+`survey_kvstore_url`. The `/` route reads `dashboard.html` and fills in
+`<!--KVSTORE_OPTIONS-->` from `ALLOWED_KVSTORE_URLS` (admin setting, else env), in
+order, via `auth.allowed_kvstore_urls_ordered()`; the first entry is the default,
+and a saved choice no longer listed falls back to it. It also replaces
+`__CLIST_URL__` (the stylesheet address). Values are HTML-escaped. The raw
+`/static/dashboard.html` still has the markers and isn't meant to be used. Because each kvstore
 instance signs tokens with its own key, `clist_kvstore_auth.sync.verify_token()`
 reads the JWT's `iss` claim and fetches *that* instance's own JWKS to verify
 the signature — open to any issuer, no allowlist, so this works for any
@@ -291,6 +297,8 @@ and receiving explicit user confirmation.
   2026-12-22: if unset, one is created once in `$DATA_DIR/ip_hash_salt` (mode 600) and
   reused (for self-hosted installs with no .env). A value saved in Admin overrides both.
 - `ADMIN_USERNAMES`      — Comma-separated kvstore usernames allowed to use `/admin/settings`
+- `CLIST_URL`            — this install's CList, source of the dashboard's
+  `interface.css` (default: https://clist.mooc.ca)
 
 ## Status
 Live as of 2026-09-11. Container `survey` running, `survey.mooc.ca` wired into

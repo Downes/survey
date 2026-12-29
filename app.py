@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import html
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import uuid
 from flask import Flask, request, jsonify, render_template, redirect, url_for, send_from_directory, g
 
 from db import get_db, close_db, init_db, DATA_DIR
-from auth import verify_identity, verify_admin_token, owns, my_owner_values, ALLOWED_KVSTORE_URLS_DEFAULT
+from auth import verify_identity, verify_admin_token, owns, my_owner_values, ALLOWED_KVSTORE_URLS_DEFAULT, allowed_kvstore_urls_ordered
 from sanitize import sanitize_html, strip_tags
 from clist_server_admin.sqlite import SettingField, init_settings_table, get_setting, register_admin_settings_routes
 
@@ -19,6 +20,8 @@ app = Flask(__name__)
 app.teardown_appcontext(close_db)
 
 BASE_URL = os.environ.get("BASE_URL", "https://survey.mooc.ca")
+# This install's CList, whose interface.css the dashboard borrows
+CLIST_URL = os.environ.get("CLIST_URL", "https://clist.mooc.ca").rstrip("/")
 
 
 def _load_or_create_secret(data_dir, name):
@@ -721,7 +724,18 @@ def _service_link_header(resp):
 
 @app.route("/")
 def dashboard():
-    return send_from_directory(app.static_folder, "dashboard.html")
+    # Fill in this install's own addresses: the account-server dropdown
+    # lists ALLOWED_KVSTORE_URLS in order (first = default), and the
+    # stylesheet comes from this install's CList.
+    with open(os.path.join(app.static_folder, "dashboard.html"),
+              encoding="utf-8") as f:
+        page = f.read()
+    options = "".join(
+        f'<option value="{html.escape(u)}">'
+        f'{html.escape(u.split("://", 1)[-1])}</option>'
+        for u in allowed_kvstore_urls_ordered())
+    return (page.replace("<!--KVSTORE_OPTIONS-->", options)
+                .replace("__CLIST_URL__", html.escape(CLIST_URL)))
 
 
 register_admin_settings_routes(app, SETTINGS_SCHEMA, get_db, verify_admin_token, SETTINGS_DEFAULTS)
