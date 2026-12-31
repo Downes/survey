@@ -38,6 +38,11 @@ server-rendered HTML form is what respondents fill out.
   interoperate). Opaque (pre-migration) tokens still fall back to the old
   `GET {KVSTORE_URL}/auth/verify` callback, since kvstore holds the hash and
   it can't be verified locally.
+- Since clist-kvstore-auth 444bdd3 (2026-12-30), key fetches use the library's
+  safe fetcher: https only, public addresses only, no redirects, with size and
+  time limits. A JWT whose `iss` isn't a canonical public https origin is
+  refused. Service tokens are not accepted yet: the `?token=` CSV export has to
+  change first (spec §6.6).
 - Owner enforcement: `surveys.owner` stores the qualified identity
   (`did:web:<kvstore-host>:users:<username>`), not a bare username — a bare
   username is not a complete identity once any kvstore instance can mint
